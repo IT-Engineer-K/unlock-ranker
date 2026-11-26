@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -16,7 +17,32 @@ from unlock_ranker.models import (
     SampleRecord,
 )
 
+logger = logging.getLogger(__name__)
+
 _WRAPPER_KEYS = ("events", "samples", "labels", "records", "items", "entries")
+_SINGLE_RECORD_HINT_KEYS = ("timestamp", "created_at", "ts", "event_id", "sample_id", "document_id")
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "y", "on"}:
+        return True
+    if text in {"0", "false", "no", "n", "off", ""}:
+        return False
+    return default
+
+
+def _first_present(rec: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in rec and rec[key] is not None:
+            return rec[key]
+    return None
 
 
 def parse_timestamp(value: str | int | float | datetime) -> datetime:
@@ -26,11 +52,11 @@ def parse_timestamp(value: str | int | float | datetime) -> datetime:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
 
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return datetime.fromtimestamp(float(value), tz=timezone.utc)
 
     text = str(value).strip()
-    if text.endswith("Z"):
+    if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
@@ -50,7 +76,7 @@ def _iter_input_files(path_or_paths: Path | str | Iterable[Path | str]) -> list[
             raise FileNotFoundError(f"Input path does not exist: {candidate}")
         if candidate.is_dir():
             for child in sorted(candidate.iterdir(), key=lambda p: p.name):
-                if child.is_file() and child.suffix.lower() in {".json", ".jsonl"}:
+                if child.is_file() and child.suffix.lower() in {".json", ".jsonl", ".ndjson"}:
                     files.append(child)
         else:
             files.append(candidate)
@@ -58,22 +84,30 @@ def _iter_input_files(path_or_paths: Path | str | Iterable[Path | str]) -> list[
 
 
 def load_records(path_or_paths: Path | str | Iterable[Path | str]) -> list[dict[str, Any]]:
-    """Load JSON or JSONL records from a file, directory, or iterable of paths."""
+    """Load JSON or JSONL/NDJSON records from a file, directory, or iterable of paths."""
     records: list[dict[str, Any]] = []
     for file_path in _iter_input_files(path_or_paths):
         text = file_path.read_text(encoding="utf-8").strip()
         if not text:
             continue
-        if file_path.suffix.lower() == ".jsonl":
+        if file_path.suffix.lower() in {".jsonl", ".ndjson"}:
             for line_no, raw_line in enumerate(text.splitlines(), start=1):
                 line = raw_line.strip()
                 if not line:
                     continue
-                obj = json.loads(line)
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    logger.warning("Skipping corrupt JSONL line %s:%d: %s", file_path, line_no, exc)
+                    continue
                 if not isinstance(obj, dict):
-                    raise ValueError(
-                        f"Expected JSON object in {file_path}:{line_no}, got {type(obj).__name__}"
+                    logger.warning(
+                        "Skipping non-object JSONL line %s:%d (%s)",
+                        file_path,
+                        line_no,
+                        type(obj).__name__,
                     )
+                    continue
                 records.append(obj)
         else:
             data = json.loads(text)
@@ -82,14 +116,16 @@ def load_records(path_or_paths: Path | str | Iterable[Path | str]) -> list[dict[
                     if isinstance(item, dict):
                         records.append(item)
             elif isinstance(data, dict):
+                looks_like_single_record = any(k in data for k in _SINGLE_RECORD_HINT_KEYS)
                 unwrapped = False
-                for key in _WRAPPER_KEYS:
-                    if isinstance(data.get(key), list):
-                        for item in data[key]:
-                            if isinstance(item, dict):
-                                records.append(item)
-                        unwrapped = True
-                        break
+                if not looks_like_single_record:
+                    for key in _WRAPPER_KEYS:
+                        if isinstance(data.get(key), list):
+                            for item in data[key]:
+                                if isinstance(item, dict):
+                                    records.append(item)
+                            unwrapped = True
+                            break
                 if not unwrapped:
                     records.append(data)
             else:
@@ -100,8 +136,15 @@ def load_records(path_or_paths: Path | str | Iterable[Path | str]) -> list[dict[
 def _parse_field_blockers(raw: Any) -> tuple[FieldBlocker, ...]:
     if not raw:
         return ()
+    if isinstance(raw, (Mapping, str)):
+        entries: Iterable[Any] = (raw,)
+    elif isinstance(raw, Iterable):
+        entries = raw
+    else:
+        return ()
+
     blockers: list[FieldBlocker] = []
-    for entry in raw:
+    for entry in entries:
         if isinstance(entry, Mapping):
             field_name = str(entry.get("field") or entry.get("name") or "unknown_field")
             reason_code = str(entry.get("reason_code") or entry.get("code") or "unspecified")
@@ -120,7 +163,7 @@ def load_events(path_or_paths: Path | str | Iterable[Path | str]) -> list[HeldEv
     """Load held-event logs into HeldEvent records."""
     events: list[HeldEvent] = []
     for idx, rec in enumerate(load_records(path_or_paths)):
-        ts_raw = rec.get("timestamp") or rec.get("created_at") or rec.get("ts")
+        ts_raw = _first_present(rec, ("timestamp", "created_at", "ts"))
         if ts_raw is None:
             raise ValueError(f"Event record at index {idx} is missing a timestamp field")
 
@@ -171,7 +214,7 @@ def load_samples(path_or_paths: Path | str | Iterable[Path | str]) -> list[Sampl
         if not sample_id:
             continue
         image_path = rec.get("image_path")
-        has_image = bool(rec.get("has_image", False))
+        has_image = _parse_bool(rec.get("has_image"), default=False)
         samples.append(
             SampleRecord(
                 sample_id=str(sample_id),
@@ -190,7 +233,7 @@ def load_labels(path_or_paths: Path | str | Iterable[Path | str]) -> list[LabelR
         sample_id = rec.get("sample_id") or rec.get("id")
         if not sample_id:
             continue
-        audited = bool(rec.get("audited", True))
+        audited = _parse_bool(rec.get("audited"), default=True)
         split = str(rec.get("split") or rec.get("bucket") or "").strip().lower()
         verdict = str(rec.get("verdict") or rec.get("status") or "").strip()
         labels.append(
@@ -208,7 +251,7 @@ def load_perf(path_or_paths: Path | str | Iterable[Path | str]) -> list[Performa
     """Load optional performance log records."""
     perf: list[PerformanceRecord] = []
     for rec in load_records(path_or_paths):
-        ts_raw = rec.get("timestamp") or rec.get("ts")
+        ts_raw = _first_present(rec, ("timestamp", "ts"))
         if ts_raw is None:
             continue
         perf.append(

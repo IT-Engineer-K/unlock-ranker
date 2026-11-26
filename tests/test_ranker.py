@@ -357,6 +357,69 @@ class TestRankBlockers(unittest.TestCase):
             self.assertIn("stage:items", table_out)
             self.assertIn("Expected <STR> got <NUM>", table_out)
 
+    def test_p1_mode_filtered_ref_now_and_label_fixes(self) -> None:
+        blk = (FieldBlocker(field="total", reason_code="mismatch", reason="Can't parse 2026-03-14T10:20:30Z"),)
+        # Other mode has much newer event (10 days later)
+        events = [
+            self._event("old-auto", hours_ago=240, mode="autosubmit", blockers=blk, sample_id="s1"),
+            self._event("new-trial", hours_ago=1, mode="trial", blockers=blk, sample_id="s2"),
+        ]
+        labels = [
+            LabelRecord(sample_id="s1", audited=False, split="REPRO"),
+            LabelRecord(sample_id="s1", audited=True, split="HOLDOUT"),
+        ]
+        summary = rank_blockers(events, rates=self.rates, labels=labels, mode="autosubmit", window="24h")
+        self.assertEqual(summary.total_events, 1)
+        row = summary.rankings[0]
+        self.assertEqual(row.normalized_reason_pattern, "Can't parse <DATETIME>")
+        self.assertEqual(row.audited_count, 1)
+        self.assertEqual(row.missing_repro, 3)
+        self.assertEqual(row.missing_holdout, 4)
+
+    def test_p1_loader_robustness(self) -> None:
+        from unlock_ranker.loader import load_events, load_labels, load_samples
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            # Single event JSON with "items" list should NOT be unwrapped as wrapper
+            single_ev = tmp / "single.json"
+            single_ev.write_text(
+                json.dumps(
+                    {
+                        "event_id": "e0",
+                        "timestamp": 0,
+                        "kind": "receipt",
+                        "field_blockers": "total:mismatch",
+                        "items": [{"name": "A", "price": 100}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            evs = load_events(single_ev)
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0].blocker_count, 1)
+
+            # Corrupt NDJSON line skipped, lowercase z parsed
+            ndjson = tmp / "events.ndjson"
+            ndjson.write_text(
+                "{broken\n"
+                + json.dumps({"event_id": "e1", "timestamp": "2026-03-20T10:00:00z", "field_blockers": {"field": "date", "reason_code": "missing"}})
+                + "\n",
+                encoding="utf-8",
+            )
+            evs2 = load_events(ndjson)
+            self.assertEqual(len(evs2), 1)
+            self.assertEqual(evs2[0].blocker_count, 1)
+
+            # String "false" parsed as False
+            smp = tmp / "samples.json"
+            smp.write_text(json.dumps([{"sample_id": "s1", "has_image": "false"}]), encoding="utf-8")
+            self.assertFalse(load_samples(smp)[0].has_image)
+
+            lbl = tmp / "labels.json"
+            lbl.write_text(json.dumps([{"sample_id": "s1", "audited": "false", "split": "REPRO"}]), encoding="utf-8")
+            self.assertFalse(load_labels(lbl)[0].audited)
+
 
 if __name__ == "__main__":
     unittest.main()

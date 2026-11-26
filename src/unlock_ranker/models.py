@@ -131,6 +131,7 @@ class BlockerKey:
     stage_or_field: str
     reason_code: str
     normalized_reason_pattern: str
+    blocker_bucket: str = ""
 
 
 @dataclass(frozen=True)
