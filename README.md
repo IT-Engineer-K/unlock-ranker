@@ -76,6 +76,10 @@ unlock-ranker --events path/to/events.jsonl --rates path/to/rates.json --window 
 | `--repro-target` | Target reproduction sample count per blocker | `3` |
 | `--holdout-target` | Target holdout sample count per blocker | `5` |
 | `--format` | Output format: `table` or `json` | `table` |
+| `--sort-by` | Ranking order: `roi`, `ai-cost`, or `ai-attempts` | `roi` |
+| `--ai-only` | Include only events with AI attempt/cost metadata | `false` |
+| `--emit-targets` | Write `targeted-sampler` `capture_targets.json` to `PATH` (or `-` for stdout) | None |
+| `--targets-top` | Max top blockers to emit with `--emit-targets` | All |
 
 ## Testing
 

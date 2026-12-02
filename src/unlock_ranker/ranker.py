@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Sequence
+from typing import Any, Sequence
 
 from unlock_ranker.loader import parse_timestamp
 from unlock_ranker.models import (
@@ -65,16 +65,19 @@ def normalize_reason_pattern(reason: str) -> str:
     return text or "<NONE>"
 
 
+SUPPORTED_SORT_KEYS = ("roi", "ai-cost", "ai-attempts")
+
+
 def _resolve_window(
     window: str,
-    events: Sequence[HeldEvent],
+    timestamps: Sequence[datetime],
     ref_now: datetime,
 ) -> tuple[datetime | None, float]:
     normalized = window.strip().lower()
     if normalized == "all":
-        if len(events) >= 2:
-            earliest = min(e.timestamp for e in events)
-            latest = max(e.timestamp for e in events)
+        if len(timestamps) >= 2:
+            earliest = min(timestamps)
+            latest = max(timestamps)
             span_days = (latest - earliest).total_seconds() / 86400.0
             return None, max(1.0, span_days)
         return None, 1.0
@@ -86,6 +89,14 @@ def _resolve_window(
     hours = WINDOW_HOURS[normalized]
     cutoff = ref_now - timedelta(hours=hours)
     return cutoff, hours / 24.0
+
+
+def _normalize_sort_by(sort_by: str) -> str:
+    normalized = sort_by.strip().lower().replace("_", "-")
+    if normalized not in SUPPORTED_SORT_KEYS:
+        supported = ", ".join(SUPPORTED_SORT_KEYS)
+        raise ValueError(f"Unsupported sort_by '{sort_by}'. Expected one of: {supported}")
+    return normalized
 
 
 def rank_blockers(
@@ -100,10 +111,13 @@ def rank_blockers(
     now: datetime | str | None = None,
     repro_target: int = 3,
     holdout_target: int = 5,
+    sort_by: str = "roi",
+    ai_only: bool = False,
 ) -> RankSummary:
     """Aggregate held events and rank actionable blockers by expected daily Unlock ROI."""
     if repro_target < 0 or holdout_target < 0:
         raise ValueError("repro_target and holdout_target must be non-negative")
+    sort_key = _normalize_sort_by(sort_by)
 
     rate_config = rates if rates is not None else RateConfig()
     mode_filter = mode.strip() if isinstance(mode, str) and mode.strip() else None
@@ -132,20 +146,7 @@ def rank_blockers(
     ]
     cutoff, window_days = _resolve_window(
         window,
-        [
-            HeldEvent(
-                event_id=e.event_id,
-                timestamp=ts,
-                kind=e.kind,
-                mode=e.mode,
-                stage=e.stage,
-                field_blockers=e.field_blockers,
-                stage_reason_code=e.stage_reason_code,
-                stage_reason=e.stage_reason,
-                sample_id=e.sample_id,
-            )
-            for e, ts in bounded_pairs
-        ],
+        [ts for _, ts in bounded_pairs],
         ref_now,
     )
     filtered_events = [
@@ -153,6 +154,12 @@ def rank_blockers(
         for e, ts in bounded_pairs
         if cutoff is None or (cutoff <= ts <= ref_now)
     ]
+    if ai_only:
+        filtered_events = [
+            e
+            for e in filtered_events
+            if e.ai_attempted or e.estimated_cost_units > 0.0 or bool(e.ai_rejected_reason.strip())
+        ]
 
     # Index samples and labels by sample_id (latest label wins; audited=False excluded from splits).
     sample_has_image: dict[str, bool] = {}
@@ -193,8 +200,28 @@ def rank_blockers(
     group_counts: dict[BlockerKey, int] = defaultdict(int)
     group_bucket: dict[BlockerKey, str] = {}
     group_sample_ids: dict[BlockerKey, set[str]] = defaultdict(set)
+    group_ai_attempted: dict[BlockerKey, int] = defaultdict(int)
+    group_ai_cost: dict[BlockerKey, float] = defaultdict(float)
+    group_ai_reasons: dict[BlockerKey, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    total_ai_attempted = 0
+    total_estimated_cost_units = 0.0
+
+    def _record_group(key: BlockerKey, bucket_label: str, ev: HeldEvent) -> None:
+        group_counts[key] += 1
+        group_bucket[key] = bucket_label
+        group_sample_ids[key].add(ev.sample_id or ev.event_id)
+        if ev.ai_attempted:
+            group_ai_attempted[key] += 1
+        group_ai_cost[key] += ev.estimated_cost_units
+        if ev.ai_rejected_reason.strip():
+            norm_ai_reason = normalize_reason_pattern(ev.ai_rejected_reason)
+            group_ai_reasons[key][norm_ai_reason] += 1
 
     for ev in filtered_events:
+        if ev.ai_attempted:
+            total_ai_attempted += 1
+        total_estimated_cost_units += ev.estimated_cost_units
+
         bcount = ev.blocker_count
         if bcount == 0:
             bucket_counts["0"] += 1
@@ -205,9 +232,7 @@ def rank_blockers(
                 normalized_reason_pattern=normalize_reason_pattern(ev.stage_reason),
                 blocker_bucket="post_stage_only",
             )
-            group_counts[key] += 1
-            group_bucket[key] = "post_stage_only"
-            group_sample_ids[key].add(ev.sample_id or ev.event_id)
+            _record_group(key, "post_stage_only", ev)
         elif bcount == 1:
             bucket_counts["1"] += 1
             blk = ev.field_blockers[0]
@@ -218,9 +243,7 @@ def rank_blockers(
                 normalized_reason_pattern=normalize_reason_pattern(blk.reason),
                 blocker_bucket="single_field",
             )
-            group_counts[key] += 1
-            group_bucket[key] = "single_field"
-            group_sample_ids[key].add(ev.sample_id or ev.event_id)
+            _record_group(key, "single_field", ev)
         else:
             bucket_counts["2+"] += 1
 
@@ -236,6 +259,9 @@ def rank_blockers(
         audited = sum(1 for sid in sids if sid in audited_samples)
         repro_cnt = sum(1 for sid in sids if sid in repro_samples)
         holdout_cnt = sum(1 for sid in sids if sid in holdout_samples)
+        top_ai_reasons = tuple(
+            sorted(group_ai_reasons[key].items(), key=lambda pair: (-pair[1], pair[0]))[:3]
+        )
 
         ranked.append(
             RankedBlocker(
@@ -252,20 +278,50 @@ def rank_blockers(
                 audited_count=audited,
                 missing_repro=max(0, repro_target - repro_cnt),
                 missing_holdout=max(0, holdout_target - holdout_cnt),
+                ai_attempted_count=group_ai_attempted[key],
+                total_estimated_cost_units=group_ai_cost[key],
+                top_ai_rejected_reasons=top_ai_reasons,
             )
         )
 
-    ranked.sort(
-        key=lambda r: (
-            -r.expected_daily_value,
-            -r.expected_daily_unlocks,
-            -r.count,
-            r.kind,
-            r.stage_or_field,
-            r.reason_code,
-            r.normalized_reason_pattern,
+    if sort_key == "ai-cost":
+        ranked.sort(
+            key=lambda r: (
+                -r.total_estimated_cost_units,
+                -r.ai_attempted_count,
+                -r.expected_daily_value,
+                -r.count,
+                r.kind,
+                r.stage_or_field,
+                r.reason_code,
+                r.normalized_reason_pattern,
+            )
         )
-    )
+    elif sort_key == "ai-attempts":
+        ranked.sort(
+            key=lambda r: (
+                -r.ai_attempted_count,
+                -r.total_estimated_cost_units,
+                -r.expected_daily_value,
+                -r.count,
+                r.kind,
+                r.stage_or_field,
+                r.reason_code,
+                r.normalized_reason_pattern,
+            )
+        )
+    else:
+        ranked.sort(
+            key=lambda r: (
+                -r.expected_daily_value,
+                -r.expected_daily_unlocks,
+                -r.count,
+                r.kind,
+                r.stage_or_field,
+                r.reason_code,
+                r.normalized_reason_pattern,
+            )
+        )
 
     total_unlocks = sum(r.expected_daily_unlocks for r in ranked)
     total_value = sum(r.expected_daily_value for r in ranked)
@@ -282,4 +338,43 @@ def rank_blockers(
         rankings=tuple(ranked),
         perf_submitted=perf_submitted,
         perf_held=perf_held,
+        total_ai_attempted=total_ai_attempted,
+        total_estimated_cost_units=total_estimated_cost_units,
+        sort_by=sort_key,
     )
+
+
+def build_capture_targets(
+    summary: RankSummary,
+    *,
+    top_n: int | None = None,
+) -> dict[str, Any]:
+    """Build a targeted-sampler capture_targets.json payload from ranked blockers."""
+    if top_n is not None and top_n <= 0:
+        raise ValueError("top_n must be positive when provided")
+
+    items = summary.rankings[:top_n] if top_n is not None else summary.rankings
+    targets: list[dict[str, Any]] = []
+    for rank, item in enumerate(items, start=1):
+        if item.blocker_bucket == "post_stage_only" and item.stage_or_field.startswith("stage:"):
+            primary_key = item.stage_or_field[len("stage:") :]
+            single_blocker: bool | None = None
+        else:
+            primary_key = item.stage_or_field
+            single_blocker = True if item.blocker_bucket == "single_field" else None
+
+        needs_evidence = (item.missing_repro > 0) or (item.missing_holdout > 0)
+        targets.append(
+            {
+                "name": f"rank-{rank}:{item.kind}:{primary_key}:{item.reason_code}",
+                "kind": item.kind,
+                "single_blocker": single_blocker,
+                "primary_key": primary_key,
+                "reason_code": item.reason_code,
+                "bucket_limit": None,
+                "force_capture": needs_evidence,
+                "priority": max(1, 1000 - (rank - 1) * 10),
+                "enabled": True,
+            }
+        )
+    return {"targets": targets}

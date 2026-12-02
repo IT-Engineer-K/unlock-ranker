@@ -15,6 +15,7 @@ from unlock_ranker.models import (
     PerformanceRecord,
     RateConfig,
     SampleRecord,
+    _validate_non_negative_finite,
 )
 
 logger = logging.getLogger(__name__)
@@ -190,6 +191,32 @@ def load_events(path_or_paths: Path | str | Iterable[Path | str]) -> list[HeldEv
         sample_raw = rec.get("sample_id")
         sample_id = str(sample_raw) if sample_raw not in (None, "") else None
 
+        ai_meta = rec.get("ai") if isinstance(rec.get("ai"), Mapping) else {}
+        raw_ai_rejected = _first_present(rec, ("ai_rejected_reason",))
+        if raw_ai_rejected is None:
+            raw_ai_rejected = ai_meta.get("rejected_reason") or ai_meta.get("ai_rejected_reason")
+        ai_rejected_reason = str(raw_ai_rejected) if raw_ai_rejected is not None else ""
+
+        raw_cost = _first_present(rec, ("estimated_cost_units",))
+        if raw_cost is None:
+            raw_cost = ai_meta.get("estimated_cost_units")
+        estimated_cost_units = (
+            _validate_non_negative_finite(raw_cost, f"events[{idx}].estimated_cost_units")
+            if raw_cost is not None
+            else 0.0
+        )
+
+        raw_ai_attempted = _first_present(rec, ("ai_attempted",))
+        if raw_ai_attempted is None and "attempted" in ai_meta:
+            raw_ai_attempted = ai_meta.get("attempted")
+        if raw_ai_attempted is None and "ai_attempted" in ai_meta:
+            raw_ai_attempted = ai_meta.get("ai_attempted")
+        ai_attempted = (
+            _parse_bool(raw_ai_attempted, default=False)
+            if raw_ai_attempted is not None
+            else bool(ai_rejected_reason.strip() or estimated_cost_units > 0.0)
+        )
+
         events.append(
             HeldEvent(
                 event_id=event_id,
@@ -201,6 +228,9 @@ def load_events(path_or_paths: Path | str | Iterable[Path | str]) -> list[HeldEv
                 stage_reason_code=stage_reason_code,
                 stage_reason=stage_reason,
                 sample_id=sample_id,
+                ai_attempted=ai_attempted,
+                ai_rejected_reason=ai_rejected_reason,
+                estimated_cost_units=estimated_cost_units,
             )
         )
     return events
