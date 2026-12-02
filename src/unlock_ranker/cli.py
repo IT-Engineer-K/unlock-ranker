@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Sequence
 
 from unlock_ranker.loader import (
@@ -15,7 +16,7 @@ from unlock_ranker.loader import (
     load_samples,
 )
 from unlock_ranker.models import RankSummary, RateConfig
-from unlock_ranker.ranker import rank_blockers
+from unlock_ranker.ranker import SUPPORTED_SORT_KEYS, build_capture_targets, rank_blockers
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,6 +84,28 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("table", "json"),
         help="Output format: table or json (default: table).",
     )
+    parser.add_argument(
+        "--sort-by",
+        default="roi",
+        choices=SUPPORTED_SORT_KEYS,
+        help="Ranking order: roi, ai-cost, or ai-attempts (default: roi).",
+    )
+    parser.add_argument(
+        "--ai-only",
+        action="store_true",
+        help="Filter to held events where AI was attempted or incurred estimated cost.",
+    )
+    parser.add_argument(
+        "--emit-targets",
+        default=None,
+        help="Write targeted-sampler capture_targets.json to PATH (or '-' for stdout).",
+    )
+    parser.add_argument(
+        "--targets-top",
+        type=int,
+        default=None,
+        help="Optional max number of top blockers to include in --emit-targets.",
+    )
     return parser
 
 
@@ -111,6 +134,11 @@ def format_table(summary: RankSummary) -> str:
         lines.append(
             f"Perf Log Totals: submitted={summary.perf_submitted}, held={summary.perf_held}"
         )
+    if summary.total_ai_attempted or summary.total_estimated_cost_units > 0:
+        lines.append(
+            f"AI Totals: attempted={summary.total_ai_attempted}, "
+            f"estimated_cost_units={summary.total_estimated_cost_units:.2f}"
+        )
 
     if not summary.rankings:
         lines.append("")
@@ -126,6 +154,8 @@ def format_table(summary: RankSummary) -> str:
         "Count",
         "Daily Unlocks",
         "Daily Value",
+        "AIAtt",
+        "AICost",
         "Img",
         "Aud",
         "MissRepro",
@@ -144,6 +174,8 @@ def format_table(summary: RankSummary) -> str:
                 str(item.count),
                 f"{item.expected_daily_unlocks:.2f}",
                 f"{item.expected_daily_value:.2f}",
+                str(item.ai_attempted_count),
+                f"{item.total_estimated_cost_units:.2f}",
                 str(item.samples_with_image),
                 str(item.audited_count),
                 str(item.missing_repro),
@@ -172,24 +204,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    events = load_events(args.events)
-    samples = load_samples(args.samples) if args.samples else None
-    labels = load_labels(args.labels) if args.labels else None
-    perf = load_perf(args.perf) if args.perf else None
-    rates = load_rates(args.rates) if args.rates else RateConfig()
+    try:
+        events = load_events(args.events)
+        samples = load_samples(args.samples) if args.samples else None
+        labels = load_labels(args.labels) if args.labels else None
+        perf = load_perf(args.perf) if args.perf else None
+        rates = load_rates(args.rates) if args.rates else RateConfig()
 
-    summary = rank_blockers(
-        events,
-        rates=rates,
-        samples=samples,
-        labels=labels,
-        perf=perf,
-        window=args.window,
-        mode=args.mode,
-        now=args.now,
-        repro_target=args.repro_target,
-        holdout_target=args.holdout_target,
-    )
+        summary = rank_blockers(
+            events,
+            rates=rates,
+            samples=samples,
+            labels=labels,
+            perf=perf,
+            window=args.window,
+            mode=args.mode,
+            now=args.now,
+            repro_target=args.repro_target,
+            holdout_target=args.holdout_target,
+            sort_by=args.sort_by,
+            ai_only=args.ai_only,
+        )
+
+        if args.emit_targets is not None:
+            targets_payload = build_capture_targets(summary, top_n=args.targets_top)
+            targets_text = json.dumps(targets_payload, indent=2, ensure_ascii=False)
+            if args.emit_targets == "-":
+                print(targets_text)
+                return 0
+            target_path = Path(args.emit_targets)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(targets_text + "\n", encoding="utf-8")
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     if args.output_format == "json":
         print(format_json(summary))

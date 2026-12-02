@@ -21,7 +21,11 @@ from unlock_ranker.models import (
     RateSpec,
     SampleRecord,
 )
-from unlock_ranker.ranker import normalize_reason_pattern, rank_blockers
+from unlock_ranker.ranker import (
+    build_capture_targets,
+    normalize_reason_pattern,
+    rank_blockers,
+)
 
 __all__ = [
     "BlockerKey",
@@ -34,6 +38,7 @@ __all__ = [
     "RateConfig",
     "RateSpec",
     "SampleRecord",
+    "build_capture_targets",
     "load_events",
     "load_labels",
     "load_perf",

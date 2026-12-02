@@ -27,6 +27,9 @@ All log inputs accept either JSONL (one JSON object per line) or JSON (a list of
   "mode": "autosubmit",
   "stage": "fields",
   "sample_id": "smp-001",
+  "ai_attempted": true,
+  "ai_rejected_reason": "Corroboration mismatch",
+  "estimated_cost_units": 1.0,
   "field_blockers": [
     {
       "field": "total_amount",
@@ -36,6 +39,8 @@ All log inputs accept either JSONL (one JSON object per line) or JSON (a list of
   ]
 }
 ```
+
+Optional AI trial fields (`ai_attempted`, `ai_rejected_reason`, `estimated_cost_units`) may be supplied at the top level or under an `ai` mapping; `ai_rejected_reason` is scrubbed with `normalize_reason_pattern()` before aggregation.
 
 When all base fields pass and the document is held at a post-stage check (e.g., `items` validation), `field_blockers` is empty (`[]`) and the stage hold is described via `stage`, `stage_reason_code` (or `reason_code`), and `stage_reason` (or `reason`):
 

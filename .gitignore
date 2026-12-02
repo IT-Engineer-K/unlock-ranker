@@ -12,6 +12,10 @@ build/
 .venv/
 venv/
 
+# Environment
+.env
+.env.*
+
 # Local runtime state and data
 state/
 samples/

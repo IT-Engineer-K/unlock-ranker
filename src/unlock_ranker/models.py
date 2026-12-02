@@ -2,9 +2,23 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Mapping
+
+
+def _validate_non_negative_finite(value: Any, field_name: str) -> float:
+    """Coerce numeric input and enforce finite non-negative bounds."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite non-negative number, got {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a finite non-negative number, got {value!r}") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{field_name} must be a finite non-negative number, got {value!r}")
+    return num
 
 
 @dataclass(frozen=True)
@@ -13,6 +27,10 @@ class RateSpec:
 
     expected_units: float
     unit_rate: float
+
+    def __post_init__(self) -> None:
+        _validate_non_negative_finite(self.expected_units, "expected_units")
+        _validate_non_negative_finite(self.unit_rate, "unit_rate")
 
     @property
     def value_per_unlock(self) -> float:
@@ -34,8 +52,12 @@ class RateConfig:
         raw_default = data.get("default")
         if isinstance(raw_default, Mapping):
             default_spec = RateSpec(
-                expected_units=float(raw_default.get("expected_units", 1.0)),
-                unit_rate=float(raw_default.get("unit_rate", 1.0)),
+                expected_units=_validate_non_negative_finite(
+                    raw_default.get("expected_units", 1.0), "default.expected_units"
+                ),
+                unit_rate=_validate_non_negative_finite(
+                    raw_default.get("unit_rate", 1.0), "default.unit_rate"
+                ),
             )
         else:
             default_spec = RateSpec(expected_units=1.0, unit_rate=1.0)
@@ -54,8 +76,14 @@ class RateConfig:
             if not isinstance(spec, Mapping):
                 continue
             kinds[str(kind_name)] = RateSpec(
-                expected_units=float(spec.get("expected_units", default_spec.expected_units)),
-                unit_rate=float(spec.get("unit_rate", default_spec.unit_rate)),
+                expected_units=_validate_non_negative_finite(
+                    spec.get("expected_units", default_spec.expected_units),
+                    f"kinds.{kind_name}.expected_units",
+                ),
+                unit_rate=_validate_non_negative_finite(
+                    spec.get("unit_rate", default_spec.unit_rate),
+                    f"kinds.{kind_name}.unit_rate",
+                ),
             )
         return cls(kinds=kinds, default=default_spec)
 
@@ -82,6 +110,12 @@ class HeldEvent:
     stage_reason_code: str = ""
     stage_reason: str = ""
     sample_id: str | None = None
+    ai_attempted: bool = False
+    ai_rejected_reason: str = ""
+    estimated_cost_units: float = 0.0
+
+    def __post_init__(self) -> None:
+        _validate_non_negative_finite(self.estimated_cost_units, "estimated_cost_units")
 
     @property
     def blocker_count(self) -> int:
@@ -151,6 +185,9 @@ class RankedBlocker:
     audited_count: int
     missing_repro: int
     missing_holdout: int
+    ai_attempted_count: int = 0
+    total_estimated_cost_units: float = 0.0
+    top_ai_rejected_reasons: tuple[tuple[str, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -167,6 +204,12 @@ class RankedBlocker:
             "audited_count": self.audited_count,
             "missing_repro": self.missing_repro,
             "missing_holdout": self.missing_holdout,
+            "ai_attempted_count": self.ai_attempted_count,
+            "total_estimated_cost_units": round(self.total_estimated_cost_units, 6),
+            "top_ai_rejected_reasons": [
+                {"reason": reason, "count": cnt}
+                for reason, cnt in self.top_ai_rejected_reasons
+            ],
         }
 
 
@@ -185,17 +228,23 @@ class RankSummary:
     rankings: tuple[RankedBlocker, ...]
     perf_submitted: int = 0
     perf_held: int = 0
+    total_ai_attempted: int = 0
+    total_estimated_cost_units: float = 0.0
+    sort_by: str = "roi"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "window": self.window,
             "window_days": round(self.window_days, 6),
             "mode": self.mode,
+            "sort_by": self.sort_by,
             "reference_time": self.reference_time.isoformat(),
             "total_events": self.total_events,
             "bucket_counts": dict(self.bucket_counts),
             "total_expected_daily_unlocks": round(self.total_expected_daily_unlocks, 6),
             "total_expected_daily_value": round(self.total_expected_daily_value, 6),
+            "total_ai_attempted": self.total_ai_attempted,
+            "total_estimated_cost_units": round(self.total_estimated_cost_units, 6),
             "perf_submitted": self.perf_submitted,
             "perf_held": self.perf_held,
             "rankings": [item.to_dict() for item in self.rankings],
