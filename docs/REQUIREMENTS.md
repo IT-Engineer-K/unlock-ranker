@@ -1,5 +1,7 @@
 # unlock-ranker Specification
 
+> **日本語概要**: `unlock-ranker` は、保留イベント（`--events`）・サンプルインデックス（`--samples`）・監査ラベル（`--labels`）・実績ログ（`--perf`）・外部レート設定（`--rates`）を入力として、ブロッカー件数分離（`0` / `1` / `2+`）、PII 非保持の理由パターン正規化、日次アンロック ROI 算出および証跡ギャップ集計をオフライン・読み取り専用・決定的かつ外部依存ゼロ（Python `>=3.10`）で実行するランク付けツールです。詳細は以下の英語仕様（原文）および [日本語 README](../README.md) を参照してください。
+
 ## 1. Purpose
 
 `unlock-ranker` ranks actionable hold blockers in an automated document-processing pipeline by their expected daily Unlock ROI. It is completely domain-agnostic: document kinds, expected units per document, and unit rates are provided externally at runtime.

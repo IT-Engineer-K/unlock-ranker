@@ -225,6 +225,18 @@ class TestDecemberImprovements(unittest.TestCase):
             summary = rank_blockers([], now=self.now)
             self.assertEqual(build_capture_targets(summary), {"targets": []})
 
+    def test_cli_help_and_table_messages_are_japanese_with_compatible_tokens(self) -> None:
+        from unlock_ranker.cli import build_parser, format_table
+
+        help_text = build_parser().format_help()
+        self.assertIn("ドキュメント処理の保留", help_text)
+        for token in ("--events", "--window", "--format", "--sort-by", "--emit-targets"):
+            self.assertIn(token, help_text)
+
+        empty_table = format_table(rank_blockers([], now=self.now))
+        self.assertIn("集計期間 (Window):", empty_table)
+        self.assertIn("ブロッカーは検出されませんでした", empty_table)
+
 
 if __name__ == "__main__":
     unittest.main()

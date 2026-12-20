@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from unlock_ranker.loader import (
     load_events,
@@ -16,95 +16,99 @@ from unlock_ranker.loader import (
     load_samples,
 )
 from unlock_ranker.models import RankSummary, RateConfig
-from unlock_ranker.ranker import SUPPORTED_SORT_KEYS, build_capture_targets, rank_blockers
+from unlock_ranker.ranker import (
+    SUPPORTED_SORT_KEYS,
+    build_capture_targets,
+    rank_blockers,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="unlock-ranker",
-        description="Rank actionable document-processing hold blockers by expected daily Unlock ROI.",
+        description="ドキュメント処理の保留（hold）ブロッカーを期待日次アンロック ROI 順にランク付けする CLI ツール。",
     )
     parser.add_argument(
         "--events",
         required=True,
-        help="Path to held-event JSON/JSONL file or directory.",
+        help="保留イベント JSON / JSONL ファイルまたはディレクトリのパス。",
     )
     parser.add_argument(
         "--samples",
         default=None,
-        help="Optional path to sample index JSON/JSONL file or directory.",
+        help="サンプルインデックス JSON / JSONL ファイルまたはディレクトリのパス（任意）。",
     )
     parser.add_argument(
         "--labels",
         default=None,
-        help="Optional path to audit label JSON/JSONL file or directory.",
+        help="監査ラベル JSON / JSONL ファイルまたはディレクトリのパス（任意）。",
     )
     parser.add_argument(
         "--perf",
         default=None,
-        help="Optional path to performance log JSON/JSONL file or directory.",
+        help="実績ログ JSON / JSONL ファイルまたはディレクトリのパス（任意）。",
     )
     parser.add_argument(
         "--rates",
         default=None,
-        help="Optional path to JSON rate config file.",
+        help="レート設定 JSON ファイルのパス（任意）。",
     )
     parser.add_argument(
         "--window",
         default="7d",
         choices=("24h", "72h", "7d", "all"),
-        help="Time window for aggregation (default: 7d).",
+        help="集計対象の時間ウィンドウ（既定: 7d）。",
     )
     parser.add_argument(
         "--mode",
         default=None,
-        help="Optional mode filter (e.g. autosubmit, trial, or custom).",
+        help="実行モードによる絞り込み（例: autosubmit, trial, 任意値）。",
     )
     parser.add_argument(
         "--now",
         default=None,
-        help="Optional ISO-8601 UTC reference timestamp (defaults to latest event timestamp).",
+        help="基準となる ISO-8601 UTC タイムスタンプ（省略時は最新イベント時刻）。",
     )
     parser.add_argument(
         "--repro-target",
         type=int,
         default=3,
-        help="Target reproduction sample count per blocker (default: 3).",
+        help="ブロッカーあたりの再現サンプル目標件数（既定: 3）。",
     )
     parser.add_argument(
         "--holdout-target",
         type=int,
         default=5,
-        help="Target holdout sample count per blocker (default: 5).",
+        help="ブロッカーあたりの評価（holdout）サンプル目標件数（既定: 5）。",
     )
     parser.add_argument(
         "--format",
         dest="output_format",
         default="table",
         choices=("table", "json"),
-        help="Output format: table or json (default: table).",
+        help="出力形式: table または json（既定: table）。",
     )
     parser.add_argument(
         "--sort-by",
         default="roi",
         choices=SUPPORTED_SORT_KEYS,
-        help="Ranking order: roi, ai-cost, or ai-attempts (default: roi).",
+        help="並び順: roi, ai-cost, または ai-attempts（既定: roi）。",
     )
     parser.add_argument(
         "--ai-only",
         action="store_true",
-        help="Filter to held events where AI was attempted or incurred estimated cost.",
+        help="AI 試行または推定コストが記録された保留イベントのみを対象にする。",
     )
     parser.add_argument(
         "--emit-targets",
         default=None,
-        help="Write targeted-sampler capture_targets.json to PATH (or '-' for stdout).",
+        help="targeted-sampler 向け capture_targets.json を PATH（'-' で標準出力）へ書き出す。",
     )
     parser.add_argument(
         "--targets-top",
         type=int,
         default=None,
-        help="Optional max number of top blockers to include in --emit-targets.",
+        help="--emit-targets に含める上位ブロッカー数の上限（任意）。",
     )
     return parser
 
@@ -118,31 +122,31 @@ def format_table(summary: RankSummary) -> str:
     """Render RankSummary as an aligned plain-text table."""
     lines: list[str] = [
         (
-            f"Window: {summary.window} ({summary.window_days:.2f}d) | "
-            f"Mode: {summary.mode or 'all'} | "
-            f"Events: {summary.total_events} "
+            f"集計期間 (Window): {summary.window} ({summary.window_days:.2f}d) | "
+            f"モード (Mode): {summary.mode or 'all'} | "
+            f"イベント数 (Events): {summary.total_events} "
             f"(0-field={summary.bucket_counts['0']}, "
             f"1-field={summary.bucket_counts['1']}, "
             f"2+-field={summary.bucket_counts['2+']})"
         ),
         (
-            f"Total Expected Daily Unlocks: {summary.total_expected_daily_unlocks:.2f} | "
-            f"Total Expected Daily Value: {summary.total_expected_daily_value:.2f}"
+            f"想定日次アンロック合計: {summary.total_expected_daily_unlocks:.2f} | "
+            f"想定日次価値合計: {summary.total_expected_daily_value:.2f}"
         ),
     ]
     if summary.perf_submitted or summary.perf_held:
         lines.append(
-            f"Perf Log Totals: submitted={summary.perf_submitted}, held={summary.perf_held}"
+            f"実績ログ合計: submitted={summary.perf_submitted}, held={summary.perf_held}"
         )
     if summary.total_ai_attempted or summary.total_estimated_cost_units > 0:
         lines.append(
-            f"AI Totals: attempted={summary.total_ai_attempted}, "
+            f"AI試行合計: attempted={summary.total_ai_attempted}, "
             f"estimated_cost_units={summary.total_estimated_cost_units:.2f}"
         )
 
     if not summary.rankings:
         lines.append("")
-        lines.append("No actionable (0-field or 1-field) blockers found.")
+        lines.append("対応対象（0項目または1項目）のブロッカーは検出されませんでした。")
         return "\n".join(lines)
 
     headers = [
